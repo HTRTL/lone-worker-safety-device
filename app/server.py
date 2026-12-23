@@ -1,4 +1,4 @@
-"""Local-only TEST operations prototype. No emergency service or external connector."""
+"""Local or hosted TEST operations prototype. No emergency service or external connector."""
 import hashlib,hmac,json,os,re,secrets,sqlite3,ssl,threading,time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -10,11 +10,27 @@ from http.cookies import SimpleCookie
 DB=os.environ.get("DB_PATH","operations.sqlite3")
 OWNER=os.environ.get("OWNER_PASSWORD","")
 TOKEN=os.environ.get("DEVICE_TOKEN","")
+MODE=os.environ.get("DEPLOYMENT_MODE","local")
+HOSTED=MODE=="hosted"
+PUBLIC_HOST=os.environ.get("PUBLIC_HOST","").lower()
+HOSTED_AUDIO=os.environ.get("ALLOW_HOSTED_TEST_AUDIO","0")=="1"
+LOCAL_HOSTS=("localhost:8081","127.0.0.1:8081")
+LOGIN_LOCK=threading.Lock()
+LOGIN_ATTEMPTS=[]
+COOKIE_SUFFIX="; Secure" if HOSTED else ""
+def login_limit():
+    if not HOSTED:return
+    now=time.monotonic()
+    with LOGIN_LOCK:
+        LOGIN_ATTEMPTS[:]=[t for t in LOGIN_ATTEMPTS if now-t<60]
+        require(len(LOGIN_ATTEMPTS)<10,"Too many login attempts; retry in a minute",429)
+        LOGIN_ATTEMPTS.append(now)
+
 STATIC=Path(__file__).parent/"static"
 KINDS={"visit.started","visit.ended","visit.overdue_local","alert.concern","alert.sos_test"}
 ALERTS={"alert.concern","alert.sos_test"}
 SERIAL="LW-001"
-# Volatile event snapshots only; never write coordinates to SQLite, logs or maps.
+# Routine visit locations are volatile; alert evidence is retained in SQLite.
 LOCATIONS={}
 LOCATION_LOCK=threading.Lock()
 LOCATION_TTL=600
@@ -245,6 +261,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control","no-store");self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         self.send_header("Referrer-Policy","no-referrer")
+        if HOSTED:self.send_header("Strict-Transport-Security","max-age=31536000")
         for k,v in (extra or {}).items():self.send_header(k,v)
         self.end_headers();self.wfile.write(body)
     def committed(self,c,status,body,**kwargs):
@@ -295,41 +312,59 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(206,wav[start:end+1],"audio/wav",headers)
     def dispatch(self):
         path=urlsplit(self.path).path;post=self.command=="POST"
-        if self.server.device_only:
+        # Container healthcheck never needs TLS or access to private data.
+        if not post and path=="/health" and self.client_address[0]=="127.0.0.1" and self.headers.get("Host")=="127.0.0.1:8080":
+            return self.send(200,{"ok":True,"test":True})
+        if HOSTED:
+            require(self.headers.get("Host","").lower() in (PUBLIC_HOST,PUBLIC_HOST+":443"),"Invalid host",403)
+            # Only the trusted reverse proxy may reach this private listener.
+            require(self.headers.get("X-Forwarded-Proto")=="https","HTTPS required",403)
+        if self.server.device_only or (HOSTED and path.startswith("/api/v1/device/")):
             require(path.startswith("/api/v1/device/"),"Not found",404)
             if path=="/api/v1/device/test-audio" and post:
+                require(not HOSTED or HOSTED_AUDIO,"Hosted test audio disabled",403)
                 # Read network data outside the SQLite write transaction, so alerts remain responsive.
                 with db() as c:self.device(c)
                 name,ids,wav=self.audio_body()
                 with db(True) as c:
                     d=self.device(c)
                     return self.committed(c,202,store_test_audio(c,d["serial"],name,ids,wav))
+            if post:
+                with db() as c:self.device(c)
+                payload=self.body()
             with db(post) as c:
                 d=self.device(c)
-                if path=="/api/v1/device/events" and post:return self.committed(c,202,add_event(c,d,self.body()))
-                if path=="/api/v1/device/heartbeat" and post:return self.committed(c,200,heartbeat(c,d,self.body()))
+                if path=="/api/v1/device/events" and post:return self.committed(c,202,add_event(c,d,payload))
+                if path=="/api/v1/device/heartbeat" and post:return self.committed(c,200,heartbeat(c,d,payload))
                 if path=="/api/v1/device/config" and not post:return self.committed(c,200,config(d))
                 if path=="/api/v1/device/config-ack" and post:
-                    p=self.body();require(set(p)=={"test","version"} and p["test"] is True and p["version"]==d["config_version"])
+                    p=payload;require(set(p)=={"test","version"} and p["test"] is True and p["version"]==d["config_version"])
                     c.execute("UPDATE devices SET applied_version=? WHERE serial=?",(p["version"],d["serial"]));return self.committed(c,200,{"test":True,"applied":True})
                 m=re.fullmatch(r"/api/v1/device/events/(\d+)/location",path)
-                if m and post:return self.committed(c,200,event_location(c,d,int(m[1]),self.body()))
+                if m and post:return self.committed(c,200,event_location(c,d,int(m[1]),payload))
                 m=re.fullmatch(r"/api/v1/device/events/(\d+)/status",path)
                 if m and not post:return self.committed(c,200,event_status(c,d["serial"],int(m[1])))
                 raise ApiError(404,"Unknown endpoint")
-        require(self.headers.get("Host") in ("localhost:8081","127.0.0.1:8081"),"Dashboard is localhost only",403)
-        if post:require(self.headers.get("Origin") in (None,"http://localhost:8081","http://127.0.0.1:8081"),"Invalid origin",403)
+        if not HOSTED:
+            require(self.headers.get("Host") in LOCAL_HOSTS,"Dashboard is localhost only",403)
+        if post:
+            origins=("https://"+PUBLIC_HOST,) if HOSTED else (None,)+tuple("http://"+h for h in LOCAL_HOSTS)
+            require(self.headers.get("Origin") in origins,"Invalid origin",403)
         if not post and path in ("/","/app.js","/style.css"):
             name="index.html" if path=="/" else path[1:];ctype={"index.html":"text/html","app.js":"text/javascript","style.css":"text/css"}[name]
             return self.send(200,(STATIC/name).read_bytes(),ctype+"; charset=utf-8")
         if not post and path=="/health":return self.send(200,{"ok":True,"test":True})
         if post and path=="/portal/login":
+            login_limit()
             p=self.body();require(p.get("username")=="owner" and isinstance(p.get("password"),str) and hmac.compare_digest(p["password"].encode(),OWNER.encode()),"Invalid login",401)
             token=secrets.token_urlsafe(32);csrf=secrets.token_urlsafe(24)
             with db(True) as c:
                 c.execute("DELETE FROM sessions WHERE expires<=?",(time.time(),))
                 c.execute("INSERT INTO sessions VALUES(?,?,?)",(digest(token),csrf,time.time()+43200))
-            return self.send(200,{"csrf":csrf,"role":"Account owner"},extra={"Set-Cookie":f"lw_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"})
+            return self.send(200,{"csrf":csrf,"role":"Account owner"},extra={"Set-Cookie":f"lw_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"+COOKIE_SUFFIX})
+        if post:
+            with db() as c:self.session(c,True)
+            payload=self.body()
         with db(post) as c:
             s=self.session(c,post)
             if path=="/portal/evidence" and not post:return self.committed(c,200,{"test":True,"packets":evidence_packets(c)})
@@ -351,9 +386,9 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/portal/session" and not post:return self.committed(c,200,{"csrf":s["csrf"],"role":"Account owner"})
             if path=="/portal/snapshot" and not post:return self.committed(c,200,snapshot(c))
             if path=="/portal/logout" and post:
-                c.execute("DELETE FROM sessions WHERE token_hash=?",(s["token_hash"],));return self.committed(c,200,{"ok":True},extra={"Set-Cookie":"lw_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"})
+                c.execute("DELETE FROM sessions WHERE token_hash=?",(s["token_hash"],));return self.committed(c,200,{"ok":True},extra={"Set-Cookie":"lw_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"+COOKIE_SUFFIX})
             if not post:raise ApiError(404,"Unknown endpoint")
-            p=self.body();serial=p.get("serial")
+            p=payload;serial=p.get("serial")
             require(isinstance(serial,str),"Device required")
             d=c.execute("SELECT * FROM devices WHERE serial=?",(serial,)).fetchone();require(d is not None,"Unknown device",404)
             if path=="/portal/ack":
@@ -401,17 +436,24 @@ class Handler(BaseHTTPRequestHandler):
     do_GET=route
     do_POST=route
 def main():
-    if len(OWNER)<16 or len(TOKEN)<32:raise SystemExit("Missing setup credentials. Run setup.py first.")
+    if MODE not in ("local","hosted"):raise SystemExit("Invalid DEPLOYMENT_MODE")
+    if len(OWNER)<16 or len(TOKEN)<32:raise SystemExit("Missing setup credentials.")
+    if HOSTED:
+        if not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",PUBLIC_HOST):
+            raise SystemExit("PUBLIC_HOST must be the exact public DNS hostname, without scheme, port or path.")
+        if len(OWNER)<24 or len(TOKEN)<43 or OWNER==TOKEN:
+            raise SystemExit("Hosted mode requires distinct randomly generated owner password (24+) and device token (43+).")
     initialise()
     portal=ThreadingHTTPServer(("0.0.0.0",8080),Handler);portal.device_only=False
-    api=ThreadingHTTPServer(("0.0.0.0",8443),Handler);api.device_only=True
-    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(os.environ.get("TLS_CERT","/tls/server.pem"),os.environ.get("TLS_KEY","/tls/server.key"))
-    api.socket=ctx.wrap_socket(api.socket,server_side=True)
-    threading.Thread(target=api.serve_forever,daemon=True).start()
+    if not HOSTED:
+        api=ThreadingHTTPServer(("0.0.0.0",8443),Handler);api.device_only=True
+        ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(os.environ.get("TLS_CERT","/tls/server.pem"),os.environ.get("TLS_KEY","/tls/server.key"))
+        api.socket=ctx.wrap_socket(api.socket,server_side=True)
+        threading.Thread(target=api.serve_forever,daemon=True).start()
     def expire():
         while True:time.sleep(5);purge_locations()
     threading.Thread(target=expire,daemon=True).start()
-    print("TEST only: localhost portal :8080; device HTTPS :8443; no emergency response",flush=True)
+    print("TEST only: "+("hosted reverse-proxy listener :8080" if HOSTED else "localhost portal :8080; device HTTPS :8443")+"; no emergency response",flush=True)
     portal.serve_forever()
 if __name__=="__main__":main()

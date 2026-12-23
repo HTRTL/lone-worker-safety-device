@@ -1,0 +1,22 @@
+# Standalone Compose file for Coolify, not an override for compose.yaml.
+services:
+  operations:
+    build: .
+    environment:
+      DEPLOYMENT_MODE: hosted
+      PUBLIC_HOST: ${PUBLIC_HOST:?Set the public DNS hostname}
+      OWNER_PASSWORD: ${OWNER_PASSWORD:?Set a random owner password}
+      DEVICE_TOKEN: ${DEVICE_TOKEN:?Set a random device token}
+      ALLOW_HOSTED_TEST_AUDIO: ${ALLOW_HOSTED_TEST_AUDIO:-0}
+    expose:
+      - "8080"
+    volumes:
+      - operations-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+volumes:
+  operations-data:

@@ -31,9 +31,9 @@ Restart the container after certificate changes (`docker compose up -d --force-r
 and reflash changed API endpoint. Do not share .env, tls/ca.key, tls/server.key
 or DeviceSecrets.h. No need to trust this CA in macOS system keychain.
 
-Open http://localhost:8080 and sign in as **owner**, using the generated password.
+Open http://localhost:8081 and sign in as **owner**, using the generated password.
 API is available at https://YOUR_MAC_IP:8443, with only device endpoints exposed.
-Docker port 8080 is bound to loopback; 8443 is bound to the chosen LAN address.
+Docker host port 8081 is bound to loopback; 8443 is bound to the chosen LAN address.
 If macOS firewall prompts, allow Docker Desktop's incoming connections on your
 trusted LAN only. Never port-forward either port. Keep on private home network.
 Stop: `docker compose down` (data retained). Do not use `down -v` while testing
@@ -161,3 +161,9 @@ free. Browser rendering couldn't be verified here (Chromium executable absent).
 No Docker build or ESP32 compile/upload was possible in this environment;
 these are the next acceptance gates on your Mac. Only v0.1.0 was previously
 compiled/flashed by you. This is not production security or safety validation.
+
+## Hosted test deployment
+
+See [HOSTING.md](HOSTING.md) for the separate Coolify Compose configuration.
+The local default is unchanged. Hosted mode requires a trusted HTTPS reverse
+proxy and new credentials; 4G delivery is not enabled by this server change.

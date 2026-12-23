@@ -33,6 +33,6 @@ password="" if a.no_wifi_prompt else getpass.getpass("Wi-Fi password: ")
 def cstring(s): return json.dumps(s,ensure_ascii=False)
 header=ROOT/"firmware/LoneWorkerWifi/DeviceSecrets.h"
 header.write_text("#pragma once\n// Generated locally. Never commit/share this file.\n"+f"constexpr char WIFI_SSID[]={cstring(ssid)};\nconstexpr char WIFI_PASSWORD[]={cstring(password)};\nconstexpr char API_BASE[]={cstring('https://'+str(ip)+':8443')};\nconstexpr char DEVICE_TOKEN[]={cstring(token)};\nconstexpr char CA_CERT[]=R\"CERT({(tls/'ca.pem').read_text()})CERT\";\n")
-print("Local credentials and TLS material created. Dashboard: http://localhost:8080")
+print("Local credentials and TLS material created. Dashboard: http://localhost:8081")
 print("Owner login: owner / "+owner)
 print("Generated firmware/LoneWorkerWifi/DeviceSecrets.h. Keep .env and tls/ca.key private.")

@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as tmp:
         opener=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),urllib.request.HTTPSHandler(context=sslctx))
         csrf=""
         def call(path,data=None,device=False,auth=True,expect=200):
-            h={"Content-Type":"application/json","X-CSRF-Token":csrf}
+            h={"Host":"127.0.0.1:8081" if not device else "127.0.0.1:8443","Content-Type":"application/json","X-CSRF-Token":csrf}
             if device and auth:h["Authorization"]="Bearer "+env["DEVICE_TOKEN"]
             url=("https://127.0.0.1:8443" if device else "http://127.0.0.1:8080")+path
             req=urllib.request.Request(url,data=None if data is None else json.dumps(data).encode(),headers=h)

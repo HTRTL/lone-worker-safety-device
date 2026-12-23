@@ -13,7 +13,7 @@ async function api(path,body){
  if(!r.ok){const e=new Error(data.error||'Request failed');e.status=r.status;throw e}return data;
 }
 let timer;function notify(t){toast.textContent=t;toast.classList.add('show');clearTimeout(timer);timer=setTimeout(()=>toast.classList.remove('show'),3500)}
-function login(err=''){ctx.csrf=null;root.innerHTML=`<div class="login"><div class="brand"><span class="brandmark"></span> Lone worker</div><h1 class="login-title">Operations workspace</h1><p>Sign in to your local management portal.</p><div class="warning">TEST MODE · No emergency response</div><form id="login"><label>Username<input name="username" value="owner" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><p class="error">${esc(err)}</p><button class="primary">Sign in</button></form></div>`;}
+function login(err=''){ctx.csrf=null;root.innerHTML=`<div class="login"><div class="brand"><span class="brandmark"></span> Lone worker</div><h1 class="login-title">Operations workspace</h1><p>Sign in to your test management portal.</p><div class="warning">TEST MODE · No emergency response</div><form id="login"><label>Username<input name="username" value="owner" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><p class="error">${esc(err)}</p><button class="primary">Sign in</button></form></div>`;}
 function locationText(x){let l=x.location;return l?`<p><strong>GNSS snapshot:</strong> ${Number(l.lat).toFixed(6)}, ${Number(l.lon).toFixed(6)} · ${time(l.fix_utc)} · ${l.delay_seconds}s after button press · ${age(l.fix_utc)}</p>`:'<p>Location unavailable / awaiting fix (no live tracking)</p>'}
 function incidents(d){return d.incidents.length?d.incidents.map(i=>`<article class="alert ${i.severity==='sos'?'sos':''}"><div class="row"><h3>${esc(i.worker)} · ${i.severity==='sos'?'TEST SOS':'Welfare concern'}</h3>${badge(i.unacknowledged?'Awaiting acknowledgement':'Acknowledged',i.unacknowledged?'warn':'ok')}</div><p>${esc(i.serial)} · ${esc(i.team)} · received ${time(i.opened)}</p>${locationText(i)}<div class="actions">${d.pending.filter(e=>e.serial===i.serial&&e.incident===i.id).map(e=>btn('Acknowledge #'+e.id,'ack',e.serial,e.id,'primary small')).join('')}${i.unacknowledged?'':btn('Resolve incident','resolve',i.serial,i.id,'small')}</div></article>`).join(''):'<div class="empty">No open incidents. Incoming test alerts appear here.</div>'}
 function visits(d){return d.visits.length?d.visits.map(v=>`<div class="item"><div><strong>${esc(v.worker)}</strong><p>${esc(v.serial)} · ${esc(v.team)} · received ${time(v.received)}</p>${locationText(v)}</div><div>${badge(v.overdue?'Overdue':'In progress',v.overdue?'warn':'ok')}<p>Due ${time(v.due)}</p></div></div>`).join(''):'<div class="empty">No active visits.</div>'}
@@ -23,7 +23,7 @@ function deviceCard(x,settings){return `<div class="card"><div class="sectionhea
 function evidenceView(){
  const items=ctx.evidence;
  return `<section class="card"><div class="sectionhead"><h2>Events &amp; evidence</h2>${badge('TEST ONLY','warn')}</div>
- <div class="warning">For ease of testing only. Audio copies and alert locations are retained in the local prototype database. Do not use real client recordings. Production retrieval permissions and retention policy will be enforced separately. Routine visit locations are not archived here.</div>
+ <div class="warning">For ease of testing only. Audio copies and alert locations are retained in the prototype database. Do not use real client recordings. Production retrieval permissions and retention policy will be enforced separately. Routine visit locations are not archived here.</div>
  ${btn('Refresh evidence','evidence','','','small')}
  ${items.length?items.map(p=>`<article class="evidence-item"><div class="row"><h3>${esc(label(p.kind))} #${p.id} · ${esc(p.worker)}</h3>${badge(p.resolved?'Resolved':p.ack_at?'Acknowledged':'Awaiting acknowledgement',p.ack_at?'ok':'warn')}</div>
  <p>${esc(p.serial)} · Incident #${p.incident} · ${p.visit?'Visit #'+p.visit:'No visit'}</p>
@@ -58,6 +58,6 @@ root.addEventListener('click',async e=>{const b=e.target.closest('[data-action]'
  if(action==='logout'){await api('/portal/logout',{});login();return}
  if(action==='ack'||action==='resolve')await api('/portal/'+action,{serial,id:Number(id)});
  else {const payload={serial,action};if(action==='battery')payload.battery=Number(document.querySelector('#sim-battery').value);await api('/portal/simulate',payload)}
- notify(action==='ack'?'Acknowledged in local portal':action==='resolve'?'Incident resolved':'Test event updated');await refresh(true)
+ notify(action==='ack'?'Acknowledged in test portal':action==='resolve'?'Incident resolved':'Test event updated');await refresh(true)
  }catch(e){notify(e.message)}finally{ctx.busy=false;b.disabled=false}});
 (async()=>{try{ctx.csrf=(await api('/portal/session')).csrf;await refresh(true)}catch{login()}setInterval(refresh,2500)})();
