@@ -1,5 +1,5 @@
 const root=document.querySelector('#root'), toast=document.querySelector('#toast');
-const ctx={csrf:null,data:null,page:'Overview',sim:'SIM-001',busy:false,evidence:[],evidenceSig:"",locationRuns:[]};
+const ctx={csrf:null,data:null,page:'Overview',sim:'SIM-001',busy:false,evidence:[],evidenceSig:"",locationRuns:[],mapStreet:null,mapZoom:new Map()};
 const esc=x=>String(x??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const time=x=>x?new Date(x*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
 const age=x=>x?Math.max(0,Math.round(Date.now()/1000-x))+'s ago':'Never';
@@ -13,7 +13,7 @@ async function api(path,body){
  if(!r.ok){const e=new Error(data.error||'Request failed');e.status=r.status;throw e}return data;
 }
 let timer;function notify(t){toast.textContent=t;toast.classList.add('show');clearTimeout(timer);timer=setTimeout(()=>toast.classList.remove('show'),3500)}
-function login(err=''){ctx.csrf=null;ctx.locationRuns=[];ctx.evidence=[];ctx.evidenceSig="";ctx.data=null;ctx.page="Overview";root.innerHTML=`<div class="login"><div class="brand"><span class="brandmark"></span> Lone worker</div><h1 class="login-title">Operations workspace</h1><p>Sign in to your test management portal.</p><div class="warning">TEST MODE · No emergency response</div><form id="login"><label>Username<input name="username" value="owner" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><p class="error">${esc(err)}</p><button class="primary">Sign in</button></form></div>`;}
+function login(err=''){ctx.csrf=null;ctx.locationRuns=[];ctx.mapStreet=null;ctx.mapZoom.clear();ctx.evidence=[];ctx.evidenceSig="";ctx.data=null;ctx.page="Overview";root.innerHTML=`<div class="login"><div class="brand"><span class="brandmark"></span> Lone worker</div><h1 class="login-title">Operations workspace</h1><p>Sign in to your test management portal.</p><div class="warning">TEST MODE · No emergency response</div><form id="login"><label>Username<input name="username" value="owner" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><p class="error">${esc(err)}</p><button class="primary">Sign in</button></form></div>`;}
 function locationText(x){let l=x.location;return l?`<p><strong>GNSS snapshot:</strong> ${Number(l.lat).toFixed(6)}, ${Number(l.lon).toFixed(6)} · ${time(l.fix_utc)} · ${l.delay_seconds}s after button press · ${age(l.fix_utc)}</p>`:'<p>Location unavailable / awaiting fix (no live tracking)</p>'}
 function incidents(d){return d.incidents.length?d.incidents.map(i=>`<article class="alert ${i.severity==='sos'?'sos':''}"><div class="row"><h3>${esc(i.worker)} · ${i.severity==='sos'?'TEST SOS':'Welfare concern'}</h3>${badge(i.unacknowledged?'Awaiting acknowledgement':'Acknowledged',i.unacknowledged?'warn':'ok')}</div><p>${esc(i.serial)} · ${esc(i.team)} · received ${time(i.opened)}</p>${locationText(i)}<div class="actions">${d.pending.filter(e=>e.serial===i.serial&&e.incident===i.id).map(e=>btn('Acknowledge #'+e.id,'ack',e.serial,e.id,'primary small')).join('')}${i.unacknowledged?'':btn('Resolve incident','resolve',i.serial,i.id,'small')}</div></article>`).join(''):'<div class="empty">No open incidents. Incoming test alerts appear here.</div>'}
 function visits(d){return d.visits.length?d.visits.map(v=>`<div class="item"><div><strong>${esc(v.worker)}</strong><p>${esc(v.serial)} · ${esc(v.team)} · received ${time(v.received)}</p>${locationText(v)}</div><div>${badge(v.overdue?'Overdue':'In progress',v.overdue?'warn':'ok')}<p>Due ${time(v.due)}</p></div></div>`).join(''):'<div class="empty">No active visits.</div>'}
@@ -52,13 +52,39 @@ function fixCard(name,f,ref){
  ${name==='Cellular'&&error!=null&&f.accuracy_m!=null?badge(error<=f.accuracy_m?'Within reported radius':'Outside reported radius',error<=f.accuracy_m?'ok':'warn'):''}</div>`;
 }
 function comparisonPlot(r){
- if(!r.reference)return '';
- const ref=r.reference;const rad=Math.PI/180;
- const points=[['GNSS',r.gnss,'#198754'],['Cellular',r.lbs,'#d38e23']].filter(x=>x[1].lat!=null).map(([name,f,color])=>({name,color,x:(f.lon-ref.lon)*111320*Math.cos(ref.lat*rad),y:(f.lat-ref.lat)*111320,r:f.accuracy_m||0}));
- if(!points.length)return '';
- const scale=Math.max(30,...points.map(p=>Math.max(Math.abs(p.x),Math.abs(p.y))+p.r))*1.15;
- const k=95/scale;
- return `<svg class="loc-plot" viewBox="0 0 340 235" role="img" aria-label="Relative location comparison, north up"><rect x="60" y="5" width="220" height="220" rx="8" fill="#eef1ed"/><path d="M170 15V215M70 115H270" stroke="#c3cbc2" stroke-dasharray="4 4"/><text x="170" y="14" text-anchor="middle" font-size="10">N</text>${points.map(p=>`<circle cx="${170+p.x*k}" cy="${115-p.y*k}" r="${p.r*k}" fill="${p.color}" opacity=".13" stroke="${p.color}"/>`).join('')}<circle cx="170" cy="115" r="4" fill="#2563eb"/>${points.map(p=>`<circle cx="${170+p.x*k}" cy="${115-p.y*k}" r="5" fill="${p.color}" stroke="white"/>`).join('')}<text x="70" y="221" font-size="10">${Math.round(scale)}m from centre to edge (approx.)</text></svg><p>Blue = reference · Green = GNSS · Orange = cellular estimate and reported radius. Local approximation, not a street map.</p>`;
+ return fieldMap.markup(r,ctx.mapStreet===r.run_id,ctx.mapZoom.get(r.run_id)||0);
+}
+function referenceNote(r){
+ const f=r.reference;
+ return f?.source==='browser'?`Phone reference · ±${Math.round(f.accuracy_m)} m reported · captured ${esc(new Date(f.captured_at*1000).toLocaleString('en-GB'))}`:'Approximate reference; use the same position as the device during the test.';
+}
+function referencePayload(f,data){
+ const p={run_id:Number(f.dataset.id),lat:Number(data.lat),lon:Number(data.lon),label:data.label};
+ if(f.dataset.phoneLat!==undefined&&p.lat===Number(f.dataset.phoneLat)&&p.lon===Number(f.dataset.phoneLon)){
+  p.source='browser';p.accuracy_m=Number(f.dataset.phoneAccuracy);p.captured_at=Number(f.dataset.phoneTime);
+ }
+ return p;
+}
+function clearPhoneReference(f){
+ for(const k of ['phoneLat','phoneLon','phoneAccuracy','phoneTime'])delete f.dataset[k];
+}
+async function phoneReference(f,b){
+ const note=f.querySelector('.reference-note');
+ if(!window.isSecureContext||!navigator.geolocation){
+  note.textContent='Phone location requires a secure HTTPS browser session. You can still enter coordinates manually.';return;
+ }
+ ctx.busy=true;b.disabled=true;note.textContent='Requesting your phone’s current location…';
+ try{
+  const pos=await new Promise((resolve,reject)=>navigator.geolocation.getCurrentPosition(resolve,reject,{enableHighAccuracy:true,timeout:15000,maximumAge:0}));
+  const c=pos.coords,ts=Math.floor(pos.timestamp/1000);
+  if(![c.latitude,c.longitude,c.accuracy,ts].every(Number.isFinite)||Math.abs(c.latitude)>90||Math.abs(c.longitude)>180||c.accuracy<0||c.accuracy>1000000||ts<1700000000)throw new Error('Location reading was invalid');
+  f.elements.lat.value=c.latitude.toFixed(7);f.elements.lon.value=c.longitude.toFixed(7);
+  f.dataset.phoneLat=f.elements.lat.value;f.dataset.phoneLon=f.elements.lon.value;
+  f.dataset.phoneAccuracy=String(c.accuracy);f.dataset.phoneTime=String(ts);f.dataset.dirty='true';
+  note.textContent=`Phone estimate ±${Math.round(c.accuracy)} m. Check that you are still at the test location, then press Save reference.`;
+ }catch(e){
+  note.textContent=e.code===1?'Location permission denied. Enter a reference manually or enable Safari location permission.':e.code===3?'Phone location timed out. Try again or enter coordinates manually.':'Phone location unavailable. Enter coordinates manually or try again.';
+ }finally{ctx.busy=false;b.disabled=false}
 }
 function locationsView(){
  const runs=ctx.locationRuns;
@@ -68,7 +94,7 @@ function locationsView(){
  ${runs.length?runs.map(r=>`<article class="evidence-item"><div class="row"><h3>${esc(r.label||'Test #'+r.run_id)}</h3><small>${esc(new Date(r.received*1000).toLocaleString('en-GB'))} received · ${esc(r.serial)}</small></div>
  <div class="loc-grid">${fixCard('GNSS',r.gnss,r.reference)}${fixCard('Cellular',r.lbs,r.reference)}</div>
  ${comparisonPlot(r)}
- <form class="location-reference" data-id="${r.run_id}"><label>Test label <input name="label" maxlength="100" value="${esc(r.label)}" placeholder="e.g. indoors, handbag"></label><div class="loc-grid"><label>Reference latitude <input name="lat" type="number" step="any" min="-90" max="90" value="${r.reference?.lat??''}" required></label><label>Reference longitude <input name="lon" type="number" step="any" min="-180" max="180" value="${r.reference?.lon??''}" required></label></div><button class="primary small">Save reference</button></form></article>`).join(''):'<div class="empty">No location tests received yet.</div>'}</section>`;
+ <form class="location-reference" data-id="${r.run_id}"${r.reference?.source==='browser'? ` data-phone-lat="${r.reference.lat}" data-phone-lon="${r.reference.lon}" data-phone-accuracy="${r.reference.accuracy_m}" data-phone-time="${r.reference.captured_at}"`:''}><label>Test label <input name="label" maxlength="100" value="${esc(r.label)}" placeholder="e.g. indoors, handbag"></label><div class="loc-grid"><label>Reference latitude <input name="lat" type="number" step="any" min="-90" max="90" value="${r.reference?.lat??''}" required></label><label>Reference longitude <input name="lon" type="number" step="any" min="-180" max="180" value="${r.reference?.lon??''}" required></label></div><div class="row"><button type="button" data-action="phone-reference" data-id="${r.run_id}">Use phone location</button><button class="primary small">Save reference</button></div><p class="reference-note" aria-live="polite">${referenceNote(r)}</p></form></article>`).join(''):'<div class="empty">No location tests received yet.</div>'}</section>`;
 }
 
 function render(){const d=ctx.data;if(!d)return;const stats=[['Active visits',d.visits.length],['Open incidents',d.incidents.length],['Overdue visits',d.visits.filter(v=>v.overdue).length],['Devices online',d.devices.filter(x=>x.online).length+'/'+d.devices.length]];
@@ -85,21 +111,43 @@ async function refresh(force=false){if(!ctx.csrf||ctx.busy&&!force)return;try{ct
  if(force||(sig!==ctx.evidenceSig&&!Array.from(root.querySelectorAll('audio')).some(a=>!a.paused&&!a.ended))){ctx.evidence=packets;ctx.evidenceSig=sig;render()}
  }else if(ctx.page==='Location tests'){
  const runs=(await api('/portal/location-tests')).runs;
- if(force||(!document.activeElement?.matches('input,select,button')&&JSON.stringify(runs)!==JSON.stringify(ctx.locationRuns))){ctx.locationRuns=runs;render()}
+ if(force||(!root.querySelector('.location-reference[data-dirty]')&&!document.activeElement?.matches('input,select,button')&&JSON.stringify(runs)!==JSON.stringify(ctx.locationRuns))){ctx.locationRuns=runs;render()}
  }else if(force||!document.activeElement?.matches('input,select,button'))render()}catch(e){if(e.status===401)login();else notify(e.message)}}
 root.addEventListener('submit',async e=>{e.preventDefault();const f=e.target;const data=Object.fromEntries(new FormData(f));ctx.busy=true;try{
  if(f.id==='login'){const r=await api('/portal/login',data);ctx.csrf=r.csrf;await refresh(true)}
- else if(f.classList.contains('location-reference')){await api('/portal/location-tests/reference',{run_id:Number(f.dataset.id),lat:Number(data.lat),lon:Number(data.lon),label:data.label});notify('Reference saved');await refresh(true)}
+ else if(f.classList.contains('location-reference')){await api('/portal/location-tests/reference',referencePayload(f,data));notify('Reference saved');await refresh(true)}
  else if(f.classList.contains('settings-form')){await api('/portal/config',{serial:f.dataset.serial,visit_seconds:Number(data.seconds)});notify('Configuration saved');await refresh(true)}
  }catch(e){if(f.id==='login')login(e.message);else notify(e.message)}finally{ctx.busy=false}});
+root.addEventListener('input',e=>{
+ const f=e.target.closest('.location-reference');
+ if(f)f.dataset.dirty='true';
+ if(f&&['lat','lon'].includes(e.target.name)){clearPhoneReference(f);f.querySelector('.reference-note').textContent='Manual reference; phone accuracy no longer applies.'}
+});
 root.addEventListener('change',e=>{if(e.target.id==='sim-select'){ctx.sim=e.target.value;render()}});
 root.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||ctx.busy)return;let {action,serial,id}=b.dataset;if(action==='nav'){ctx.page=id;render();if(id==='Evidence'||id==='Location tests')await refresh(true);return}
+ if(action==='phone-reference'){const f=b.closest('.location-reference');if(f)await phoneReference(f,b);return}
+ if(action.startsWith('map-')){
+  const run=ctx.locationRuns.find(r=>r.run_id===Number(id));if(!run)return;
+  const oldStreet=ctx.mapStreet,delta=ctx.mapZoom.get(run.run_id)||0;
+  if(action==='map-toggle')ctx.mapStreet=oldStreet===run.run_id?null:run.run_id;
+  else if(action==='map-fit')ctx.mapZoom.delete(run.run_id);
+  else if(action==='map-zoom-in'||action==='map-zoom-out'){
+   const g=fieldMap.geometry(run,delta);if(g)ctx.mapZoom.set(run.run_id,Math.max(-g.baseZoom,Math.min(19-g.baseZoom,delta+(action==='map-zoom-in'?1:-1))));
+  }
+  for(const map of root.querySelectorAll('[data-map-id]')){
+   const key=Number(map.dataset.mapId);
+   if(key===run.run_id||(action==='map-toggle'&&key===oldStreet)){
+    const row=ctx.locationRuns.find(r=>r.run_id===key);if(row)map.outerHTML=comparisonPlot(row);
+   }
+  }
+  return;
+ }
  if(action==='evidence'||action==='locations'){await refresh(true);return}
  if(action==='export-locations'){
   const blob=new Blob([JSON.stringify({test:true,runs:ctx.locationRuns},null,2)],{type:'application/json'});
   const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='location-tests.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);return;
  }
- if(action==='clear-locations'){if(confirm('Delete all location test results?')){ctx.busy=true;try{await api('/portal/location-tests/clear',{});await refresh(true)}catch(e){notify(e.message)}finally{ctx.busy=false}}return}
+ if(action==='clear-locations'){if(confirm('Delete all location test results?')){ctx.busy=true;try{await api('/portal/location-tests/clear',{});ctx.mapStreet=null;ctx.mapZoom.clear();await refresh(true)}catch(e){notify(e.message)}finally{ctx.busy=false}}return}
  ctx.busy=true;b.disabled=true;try{
  if(action==='logout'){await api('/portal/logout',{});login();return}
  if(action==='ack'||action==='resolve')await api('/portal/'+action,{serial,id:Number(id)});

@@ -71,13 +71,20 @@ def test_snapshot():
         purge_tests()
         return {"test":True,"runs":sorted((dict(row) for row in LOCATION_TESTS.values()),key=lambda x:x["received"],reverse=True)}
 def test_reference(p):
-    require(set(p)=={"run_id","lat","lon","label"} and uint(p["run_id"],False))
+    base={"run_id","lat","lon","label"}
+    browser=base|{"source","accuracy_m","captured_at"}
+    require(set(p) in (base,browser) and uint(p["run_id"],False))
     require(type(p["lat"]) in (float,int) and -90<=p["lat"]<=90 and type(p["lon"]) in (float,int) and -180<=p["lon"]<=180)
     require(isinstance(p["label"],str) and len(p["label"])<=100)
+    ref={"lat":p["lat"],"lon":p["lon"],"source":"manual"}
+    if set(p)==browser:
+        require(p["source"]=="browser" and type(p["accuracy_m"]) in (float,int) and 0<=p["accuracy_m"]<=1000000)
+        require(uint(p["captured_at"],False) and 1700000000<=p["captured_at"]<=time.time()+300)
+        ref.update(source="browser",accuracy_m=p["accuracy_m"],captured_at=p["captured_at"])
     with TEST_LOCK:
         purge_tests();row=LOCATION_TESTS.get((SERIAL,p["run_id"]))
         require(row is not None,"Unknown or expired test",404)
-        row["reference"]={"lat":p["lat"],"lon":p["lon"]};row["label"]=p["label"]
+        row["reference"]=ref;row["label"]=p["label"]
     return {"ok":True}
 def purge_locations():
     now=time.time()
@@ -307,8 +314,10 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(body,str):body=body.encode()
         self.send_response(status);self.send_header("Content-Type",ctype);self.send_header("Content-Length",str(len(body)))
         self.send_header("Cache-Control","no-store");self.send_header("X-Content-Type-Options","nosniff")
-        self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-        self.send_header("Referrer-Policy","no-referrer")
+        # Only the portal document may request explicitly enabled OSM tile images.
+        html=ctype.startswith("text/html")
+        self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'"+(" https://tile.openstreetmap.org" if html else "")+"; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("Referrer-Policy","origin" if html else "no-referrer")
         if HOSTED:self.send_header("Strict-Transport-Security","max-age=31536000")
         for k,v in (extra or {}).items():self.send_header(k,v)
         self.end_headers();self.wfile.write(body)
@@ -399,8 +408,8 @@ class Handler(BaseHTTPRequestHandler):
         if post:
             origins=("https://"+PUBLIC_HOST,) if HOSTED else (None,)+tuple("http://"+h for h in LOCAL_HOSTS)
             require(self.headers.get("Origin") in origins,"Invalid origin",403)
-        if not post and path in ("/","/app.js","/style.css"):
-            name="index.html" if path=="/" else path[1:];ctype={"index.html":"text/html","app.js":"text/javascript","style.css":"text/css"}[name]
+        if not post and path in ("/","/app.js","/style.css","/location-map.js"):
+            name="index.html" if path=="/" else path[1:];ctype={"index.html":"text/html","app.js":"text/javascript","location-map.js":"text/javascript","style.css":"text/css"}[name]
             return self.send(200,(STATIC/name).read_bytes(),ctype+"; charset=utf-8")
         if not post and path=="/health":return self.send(200,{"ok":True,"test":True})
         if post and path=="/portal/login":

@@ -22,6 +22,18 @@ with tempfile.TemporaryDirectory() as tmp:
         else:raise RuntimeError("server not ready")
         call("/health",expected=403,Host="bad.example.test")
         call("/health",expected=403,**{"X-Forwarded-Proto":"http"})
+        # The portal permits only opt-in OSM images, not remote scripts.
+        conn=http.client.HTTPConnection("127.0.0.1",8080,timeout=4)
+        conn.request("GET","/",headers={"Host":host,"X-Forwarded-Proto":"https"})
+        doc=conn.getresponse();html=doc.read()
+        assert doc.status==200 and b"/location-map.js" in html
+        assert "img-src 'self' https://tile.openstreetmap.org" in doc.getheader("Content-Security-Policy")
+        assert "script-src 'self';" in doc.getheader("Content-Security-Policy")
+        assert doc.getheader("Referrer-Policy")=="origin"
+        conn.request("GET","/location-map.js",headers={"Host":host,"X-Forwarded-Proto":"https"})
+        js=conn.getresponse();assert js.status==200 and b"fieldMap" in js.read()
+        assert js.getheader("Referrer-Policy")=="no-referrer"
+        conn.close()
         call("/portal/snapshot",expected=401)
         call("/portal/evidence",expected=401)
         call("/portal/evidence/packet/1.zip",expected=401)
@@ -60,6 +72,14 @@ with tempfile.TemporaryDirectory() as tmp:
         rows,_=call("/portal/location-tests",**session);assert len(rows["runs"])==1 and rows["runs"][0]["reference"] is None
         call("/portal/location-tests/reference",{"run_id":9,"lat":1.0,"lon":2.0,"label":"Office bench"},**session)
         rows,_=call("/portal/location-tests",**session);assert rows["runs"][0]["reference"]["lat"]==1.0
+        phone={"run_id":9,"lat":1.0001,"lon":2.0001,"label":"Phone","source":"browser","accuracy_m":9.5,"captured_at":int(time.time())}
+        call("/portal/location-tests/reference",phone,**session)
+        rows,_=call("/portal/location-tests",**session)
+        assert rows["runs"][0]["reference"]["source"]=="browser" and rows["runs"][0]["reference"]["accuracy_m"]==9.5
+        call("/portal/location-tests/reference",{**phone,"accuracy_m":-1},expected=422,**session)
+        call("/portal/location-tests/reference",{**phone,"captured_at":12},expected=422,**session)
+        call("/portal/location-tests/reference",{"run_id":9,"lat":1.0,"lon":2.0,"label":"Manual"},**session)
+        rows,_=call("/portal/location-tests",**session);assert rows["runs"][0]["reference"]["source"]=="manual" and "accuracy_m" not in rows["runs"][0]["reference"]
         call("/portal/location-tests/clear",{},**session)
         rows,_=call("/portal/location-tests",**session);assert not rows["runs"]
         # Reporting transport is backward compatible and does not hide evidence.

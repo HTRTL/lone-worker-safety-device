@@ -1,0 +1,26 @@
+// Run with Node.js. Pure rendering/geometry: no external requests.
+const fs=require('node:fs'), vm=require('node:vm'), assert=require('node:assert/strict');
+const ctx=vm.createContext({});
+vm.runInContext(fs.readFileSync('app/static/location-map.js','utf8')+';globalThis.map=fieldMap;',ctx);
+const map=ctx.map;
+const test={run_id:1,lbs:{status:'fix',lat:51.5,lon:-0.13,accuracy_m:550},gnss:{status:'error',lat:null,lon:null}};
+let g=map.geometry(test);
+assert.equal(g.radius,550);
+assert.equal(g.marks.length,1);
+assert.equal(g.ring.length,96);
+assert(g.ring.every(p=>p.x>=0&&p.x<=480&&p.y>=0&&p.y<=340));
+const span=Math.max(...g.ring.map(p=>p.x))-Math.min(...g.ring.map(p=>p.x));
+assert(Math.abs(span/g.scalePx*g.scaleM-1100)<4);
+assert(!map.markup(test).includes('<image'));
+assert(map.markup(test).includes('550 m reported radius'));
+assert(map.markup(test,true).includes('https://tile.openstreetmap.org/'));
+assert(map.markup(test,true).includes('© OpenStreetMap contributors'));
+assert(g.tiles.length<=12);
+const ref={...test,reference:{lat:51.503,lon:-0.132},gnss:{lat:51.501,lon:-0.131}};
+assert.equal(map.geometry(ref).marks.length,3);
+assert.equal(map.geometry(test,1).zoom,g.zoom+1);
+assert.equal(map.geometry({run_id:2,lbs:{lat:null,lon:null},gnss:{lat:null,lon:null}}),null);
+const dateline=map.geometry({...test,lbs:{lat:0,lon:179.999,accuracy_m:550},reference:{lat:0,lon:-179.999}});
+assert(dateline.zoom>10);
+assert(dateline.tiles.every(t=>t.x>=0&&t.x<2**t.z));
+console.log('PASS: fit, 550m radius projection, missing GNSS, reference, zoom, antimeridian, opt-in tiles and attribution');
