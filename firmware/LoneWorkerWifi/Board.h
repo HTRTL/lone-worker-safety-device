@@ -8,5 +8,5 @@ constexpr int SD_CLK=5, SD_CMD=4, SD_DATA=6;
 constexpr int MODEM_RX=17, MODEM_TX=18;
 constexpr uint8_t HAPTIC=0x5A, GAUGE=0x36;
 constexpr uint32_t VISIT_MS=120000, RECORD_MS=30000, RECORD_MAX_MS=120000;
-constexpr char VERSION[]="0.4.6-clock-test";
+constexpr char VERSION[]="0.4.8-field-controls";
 }

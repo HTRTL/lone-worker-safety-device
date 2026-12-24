@@ -15,7 +15,7 @@ int main(){
  auto data=loc.data();
  assert(data.lbs.status==1&&data.lbs.accuracy==550&&data.gnss.status==2);
  loc.sent();assert(!loc.pending());
- loc.begin(1000);loc.tick(67000,false);
+ loc.begin(1000,12345);assert(loc.data().remote&&loc.data().id==12345);loc.tick(67000,false);
  assert(!loc.active()&&!loc.cleanupOK()&&!loc.pending());
  TlsBench tls;Serial1.output.clear();tls.begin(0,false);
  tls.line("+CGATT: 1",100);tls.line("OK",101);tls.line("+CPSI: LTE,Online,234-20",102);tls.line("OK",102);tls.line("OK",102);

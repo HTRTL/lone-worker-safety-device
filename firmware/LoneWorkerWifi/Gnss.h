@@ -18,11 +18,12 @@ class Gnss {
   LocationTest locationTest;
   TlsBench tlsBench;
   bool modemQuarantined=false;
-  bool diag=false, diagBusy=false, diagExit=false;
+  bool diag=false, diagBusy=false, diagExit=false, remoteLocation=false;
+  uint32_t remoteStarted=0;
   bool lbsPending=false,lbsAck=false,lbsResult=false;
   uint32_t diagDeadline=0, diagTouched=0, diagLastRx=0;
   void finishDiag(){
-    diag=false;diagBusy=false;diagExit=false;len=0;overflow=false;
+    diag=false;diagBusy=false;diagExit=false;remoteLocation=false;len=0;overflow=false;
     lbsPending=false;lbsAck=false;lbsResult=false;
     Serial.println("MODEM diagnostics closed; automatic GNSS resumed");
   }
@@ -128,6 +129,7 @@ class Gnss {
   }
 public:
   bool diagnosticSession()const{return diag;}
+  bool modemIdleForPpp()const{return diag&&!diagBusy&&!diagExit&&!modemQuarantined&&mode==Off&&!active()&&!Serial1.available()&&!len&&millis()-diagLastRx>=300;}
   void tlsDiagnostics(uint32_t now,bool invalid){
     if(!diag||diagExit||diagBusy||modemQuarantined||now-diagLastRx<300){
       Serial.println("TLS requires idle M diagnostic session");return;
@@ -140,6 +142,14 @@ public:
       Serial.println("LOC requires idle M session and no pending sample; wait for upload or discard with DROPLOC");return;
     }
     diagBusy=true;diagTouched=now;locationTest.begin(now);
+  }
+  void remoteControl(uint32_t id,uint32_t now,bool blocked){
+    if(remoteLocation&&!diagExit&&(blocked||id!=remoteStarted))endDiagnostics();
+    if(locationTest.pending()&&locationTest.data().remote&&(blocked||locationTest.data().id!=id))locationTest.discard();
+    if(!id||blocked||id==remoteStarted||diag||mode!=Off||active()||modemQuarantined||
+       locationTest.pending()||Serial1.available()||len)return;
+    remoteStarted=id;remoteLocation=true;diag=true;diagBusy=true;diagExit=false;diagTouched=now;diagLastRx=now;
+    locationTest.begin(now,id);
   }
   bool locationPending()const{return locationTest.pending();}
   LocationReport locationData()const{return locationTest.data();}
@@ -208,7 +218,7 @@ public:
     if(privacy)locationTest.discard();
     if(modemQuarantined)return;
     if(diag){
-      if((state.visit||state.incident)&&!diagExit)endDiagnostics();
+      if(((state.visit&&!remoteLocation)||state.incident|| (remoteLocation&&active()))&&!diagExit)endDiagnostics();
       bool gpsWasActive=gpsBench.active(),locWasActive=locationTest.active(),tlsWasActive=tlsBench.active();
       for(int i=0;i<256&&Serial1.available();i++){
         char c=Serial1.read();diagLastRx=now;
@@ -248,10 +258,11 @@ public:
         return;
       }
       if(locWasActive){
-        locationTest.tick(now,diagExit||privacy||state.visit||state.incident);
+        locationTest.tick(now,diagExit||privacy||(state.visit&&!remoteLocation)||state.incident||(remoteLocation&&active()));
         if(!locationTest.active()){
           diagBusy=false;diagTouched=now;diagLastRx=now;
           if(!locationTest.cleanupOK()){finishDiag();modemQuarantined=true;}
+          else if(remoteLocation)finishDiag();
         }
         return;
       }

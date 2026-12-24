@@ -10,7 +10,7 @@
 enum class AudioState : uint8_t { Ready, Started, Extended, Finished, Error, Stopped };
 struct AudioReport { AudioState state; uint32_t event, session, bytes; char path[56]; uint32_t links[24]; uint8_t count; };
 class Recorder {
-  struct Command {uint32_t event;bool stop;};
+  struct Command {uint32_t event;bool stop;uint32_t duration;};
   QueueHandle_t commands=nullptr,reports=nullptr;
   I2SClass mic;
   File file;
@@ -44,12 +44,12 @@ class Recorder {
       report(stopped?AudioState::Stopped:AudioState::Finished);
     else report(AudioState::Error); // preserve partial, never clear or overwrite it
   }
-  void trigger(uint32_t event) {
+  void trigger(uint32_t event,uint32_t duration) {
     if(recording){
       if(linkCount<24)links[linkCount++]=event;
       uint32_t elapsed=millis()-start;
       uint32_t remaining=elapsed<board::RECORD_MAX_MS?board::RECORD_MAX_MS-elapsed:0;
-      deadline=millis()+min(board::RECORD_MS,remaining);
+      deadline=millis()+min(duration,remaining);
       report(AudioState::Extended,event);return;
     }
     bytes=0;session=event;linkCount=1;links[0]=event;
@@ -65,7 +65,7 @@ class Recorder {
     mic.setTimeout(100);
     file=SD_MMC.open(partial,FILE_WRITE);
     if(!file || !header(0)){if(file)file.close();mic.end();report(AudioState::Error,event);return;}
-    recording=true;start=millis();deadline=start+board::RECORD_MS;report(AudioState::Started,event);
+    recording=true;start=millis();deadline=start+duration;report(AudioState::Started,event);
   }
   void run() {
     mounted=SD_MMC.setPins(board::SD_CLK,board::SD_CMD,board::SD_DATA)&&SD_MMC.begin("/sdcard",true,false);
@@ -73,7 +73,7 @@ class Recorder {
     for(;;){
       Command c{};
       if(xQueueReceive(commands,&c,recording?0:pdMS_TO_TICKS(100))==pdTRUE){
-        if(c.stop)finish(false,true);else trigger(c.event);
+        if(c.stop)finish(false,true);else trigger(c.event,c.duration);
       }
       if(!recording)continue;
       if(int32_t(millis()-deadline)>=0){finish(false);continue;}
@@ -94,7 +94,7 @@ public:
     if(!commands||!reports)return false;
     return xTaskCreate(entry,"audio",8192,this,1,nullptr)==pdPASS;
   }
-  bool request(uint32_t id){Command c{id,false};return commands&&xQueueSend(commands,&c,0)==pdTRUE;}
-  bool stop(){Command c{0,true};return commands&&xQueueSend(commands,&c,0)==pdTRUE;}
+  bool request(uint32_t id,uint32_t duration=board::RECORD_MS){Command c{id,false,min(duration,board::RECORD_MAX_MS)};return commands&&xQueueSend(commands,&c,0)==pdTRUE;}
+  bool stop(){Command c{0,true,0};return commands&&xQueueSend(commands,&c,0)==pdTRUE;}
   bool poll(AudioReport& r){return reports&&xQueueReceive(reports,&r,0)==pdTRUE;}
 };

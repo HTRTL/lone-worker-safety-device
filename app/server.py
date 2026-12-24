@@ -34,15 +34,61 @@ SERIAL="LW-001"
 LOCATIONS={}
 LOCATION_LOCK=threading.Lock()
 LOCATION_TTL=600
-# Opt-in field tests only: separate from operational visits and evidence.
-# Volatile by design, limited to 100 samples / 24 hours.
-LOCATION_TESTS={}
-TEST_LOCK=threading.Lock()
-TEST_TTL=86400
-def purge_tests():
-    now=time.time()
-    for key,row in list(LOCATION_TESTS.items()):
-        if now-row["received"]>=TEST_TTL:LOCATION_TESTS.pop(key,None)
+# Explicit field-test history and controls, separate from incident evidence.
+TEST_LIMIT=1000
+SESSION_SECONDS=1800
+JOB_SECONDS=240
+def controls(c):
+    return dict(c.execute("SELECT * FROM prototype_controls WHERE serial=?",(SERIAL,)).fetchone())
+def update_controls(c,**kw):
+    c.execute("UPDATE prototype_controls SET "+",".join(k+"=?" for k in kw)+" WHERE serial=?",(*kw.values(),SERIAL))
+def new_job(c,now):
+    while True:
+        i=secrets.randbelow(4294967295)+1
+        if i!=controls(c)["request_id"] and not c.execute("SELECT 1 FROM location_test_results WHERE serial=? AND run_id=?",(SERIAL,i)).fetchone():break
+    q=controls(c)
+    end=min(now+JOB_SECONDS,q["session_until"]) if q["interval_seconds"] and q["session_until"]>now else now+JOB_SECONDS
+    update_controls(c,request_id=i,request_status="queued",request_expires=end)
+def advance_controls(c,d):
+    now=time.time();q=controls(c)
+    if q["request_status"] in ("queued","offered") and now>=q["request_expires"]:
+        update_controls(c,request_status="expired",next_due=now+q["interval_seconds"])
+    q=controls(c)
+    if q["session_until"]<=now and q["interval_seconds"]:
+        update_controls(c,interval_seconds=0,session_until=0)
+    q=controls(c)
+    if q["interval_seconds"] and q["next_due"]<=now and q["request_status"] not in ("queued","offered") and not d["privacy"]:
+        if c.execute("SELECT COUNT(*) FROM location_test_results").fetchone()[0]<TEST_LIMIT:new_job(c,now)
+        else:update_controls(c,interval_seconds=0,session_until=0)
+    return controls(c)
+def prototype_config(c,d):
+    q=advance_controls(c,d);now=time.time()
+    job=q["request_id"] if q["request_status"] in ("queued","offered") and not d["privacy"] else 0
+    if job:update_controls(c,request_status="offered")
+    lease=max(0,int(q["record_until"]-now))
+    return {"location_id":job,"location_ttl":max(0,int(q["request_expires"]-now)) if job else 0,
+            "record_id":q["record_id"] if lease else 0,"record_ttl":lease,"record_duration":q["record_duration"],
+            "upload":bool(q["upload"] and (not HOSTED or HOSTED_AUDIO))}
+def prototype_action(c,p):
+    now=time.time();q=controls(c);action=p.get("action")
+    if action in ("once","start","stop"):
+        require(set(p)==({"action","interval"} if action=="start" else {"action"}))
+        if action=="stop":
+            update_controls(c,interval_seconds=0,session_until=0,request_status="cancelled");return {"ok":True}
+        require(q["request_status"] not in ("queued","offered") or now>=q["request_expires"],"A test is already pending",409)
+        require(c.execute("SELECT COUNT(*) FROM location_test_results").fetchone()[0]<TEST_LIMIT,"History full; export and clear first",409)
+        if action=="start":
+            require(type(p["interval"]) is int and p["interval"] in (30,60,120,300))
+            update_controls(c,interval_seconds=p["interval"],session_until=now+SESSION_SECONDS)
+        new_job(c,now)
+    elif action=="arm":
+        require(set(p)=={"action","duration","upload"} and type(p["duration"]) is int and p["duration"] in (15,30,60,120) and type(p["upload"]) is bool)
+        require(not p["upload"] or not HOSTED or HOSTED_AUDIO,"Hosted test audio uploads disabled",403)
+        update_controls(c,record_id=secrets.randbelow(4294967295)+1,record_until=now+SESSION_SECONDS,record_duration=p["duration"],upload=int(p["upload"]))
+    elif action=="disarm":
+        require(set(p)=={"action"});update_controls(c,record_until=0)
+    else:raise ApiError(422,"Unknown prototype action")
+    return {"ok":True}
 def validate_test_fix(f,source):
     require(isinstance(f,dict) and set(f)=={"status","elapsed_ms","lat","lon","accuracy_m","satellites","hdop"})
     require(f["status"] in ("fix","timeout","error","unavailable") and uint(f["elapsed_ms"]) and f["elapsed_ms"]<=360000)
@@ -52,25 +98,37 @@ def validate_test_fix(f,source):
     for field,limit in (("accuracy_m",1000000),("satellites",300),("hdop",100)):
         v=f[field];require(v is None or (type(v) in (int,float) and 0<=v<=limit))
     require(f["accuracy_m"] is None if source=="gnss" else f["satellites"] is None and f["hdop"] is None)
-def store_location_test(d,p):
-    require(set(p)=={"test","run_id","gnss","lbs"} and p["test"] is True and uint(p["run_id"],False))
+def store_location_test(c,d,p):
+    base={"test","run_id","gnss","lbs"}
+    require(set(p) in (base,base|{"remote"}) and p["test"] is True and uint(p["run_id"],False))
+    require("remote" not in p or p["remote"] is True)
     require(not d["privacy"],"Privacy mode enabled",409)
     for source in ("gnss","lbs"):validate_test_fix(p[source],source)
     key=(d["serial"],p["run_id"])
-    with TEST_LOCK:
-        purge_tests()
-        old=LOCATION_TESTS.get(key)
-        if old:
-            require(old["gnss"]==p["gnss"] and old["lbs"]==p["lbs"],"Conflicting test ID",409)
-        else:
-            if len(LOCATION_TESTS)>=100:LOCATION_TESTS.pop(min(LOCATION_TESTS,key=lambda k:LOCATION_TESTS[k]["received"]))
-            LOCATION_TESTS[key]={"serial":d["serial"],"run_id":p["run_id"],"received":time.time(),"gnss":p["gnss"],"lbs":p["lbs"],"reference":None,"label":""}
+    old=c.execute("SELECT * FROM location_test_results WHERE serial=? AND run_id=?",key).fetchone()
+    if old:
+        require(json.loads(old["gnss"])==p["gnss"] and json.loads(old["lbs"])==p["lbs"],"Conflicting test ID",409)
+    else:
+        q=controls(c)
+        if p.get("remote"):
+            require(q["request_id"]==p["run_id"] and q["request_status"] in ("queued","offered") and time.time()<q["request_expires"],"Test cancelled or expired",409)
+        require(c.execute("SELECT COUNT(*) FROM location_test_results").fetchone()[0]<TEST_LIMIT,"History full",409)
+        c.execute("INSERT INTO location_test_results(serial,run_id,received,gnss,lbs) VALUES(?,?,?,?,?)",(*key,time.time(),json.dumps(p["gnss"]),json.dumps(p["lbs"])))
+        if p.get("remote"):update_controls(c,request_status="completed",next_due=time.time()+q["interval_seconds"])
     return {"test":True,"stored":True,"run_id":p["run_id"]}
-def test_snapshot():
-    with TEST_LOCK:
-        purge_tests()
-        return {"test":True,"runs":sorted((dict(row) for row in LOCATION_TESTS.values()),key=lambda x:x["received"],reverse=True)}
-def test_reference(p):
+def test_snapshot(c):
+    q=controls(c);q["hosted_audio_allowed"]=not HOSTED or HOSTED_AUDIO
+    now=time.time()
+    if q["request_status"] in ("queued","offered") and q["request_expires"]<=now:q["request_status"]="expired"
+    if q["session_until"]<=now:q["interval_seconds"]=0;q["session_until"]=0
+    if q["record_until"]<=now:q["record_until"]=0
+    rows=[]
+    for row in c.execute("SELECT * FROM location_test_results ORDER BY received DESC"):
+        d=dict(row)
+        for field in ("gnss","lbs","reference"):d[field]=json.loads(d[field]) if d[field] else None
+        rows.append(d)
+    return {"test":True,"runs":rows,"controls":q}
+def test_reference(c,p):
     base={"run_id","lat","lon","label"}
     browser=base|{"source","accuracy_m","captured_at"}
     require(set(p) in (base,browser) and uint(p["run_id"],False))
@@ -81,10 +139,8 @@ def test_reference(p):
         require(p["source"]=="browser" and type(p["accuracy_m"]) in (float,int) and 0<=p["accuracy_m"]<=1000000)
         require(uint(p["captured_at"],False) and 1700000000<=p["captured_at"]<=time.time()+300)
         ref.update(source="browser",accuracy_m=p["accuracy_m"],captured_at=p["captured_at"])
-    with TEST_LOCK:
-        purge_tests();row=LOCATION_TESTS.get((SERIAL,p["run_id"]))
-        require(row is not None,"Unknown or expired test",404)
-        row["reference"]=ref;row["label"]=p["label"]
+    result=c.execute("UPDATE location_test_results SET reference=?,label=? WHERE serial=? AND run_id=?",(json.dumps(ref),p["label"],SERIAL,p["run_id"]))
+    require(result.rowcount==1,"Unknown test",404)
     return {"ok":True}
 def purge_locations():
     now=time.time()
@@ -164,6 +220,14 @@ CREATE TABLE IF NOT EXISTS evidence_audio(
  serial TEXT NOT NULL, event_id INTEGER NOT NULL, name TEXT NOT NULL,
  PRIMARY KEY(serial,event_id,name), FOREIGN KEY(serial,event_id) REFERENCES events(serial,id),
  FOREIGN KEY(serial,name) REFERENCES test_audio(serial,name));
+CREATE TABLE IF NOT EXISTS location_test_results(
+ serial TEXT NOT NULL, run_id INTEGER NOT NULL, received REAL NOT NULL, gnss TEXT NOT NULL, lbs TEXT NOT NULL,
+ reference TEXT, label TEXT NOT NULL DEFAULT '', PRIMARY KEY(serial,run_id));
+CREATE TABLE IF NOT EXISTS prototype_controls(
+ serial TEXT PRIMARY KEY, request_id INTEGER NOT NULL DEFAULT 0, request_status TEXT NOT NULL DEFAULT 'idle',
+ request_expires REAL NOT NULL DEFAULT 0, interval_seconds INTEGER NOT NULL DEFAULT 0, session_until REAL NOT NULL DEFAULT 0,
+ next_due REAL NOT NULL DEFAULT 0, record_id INTEGER NOT NULL DEFAULT 0, record_until REAL NOT NULL DEFAULT 0,
+ record_duration INTEGER NOT NULL DEFAULT 30, upload INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, csrf TEXT NOT NULL, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at REAL NOT NULL, action TEXT NOT NULL, serial TEXT, ref INTEGER);
 """
@@ -186,6 +250,7 @@ def initialise():
         c.execute("UPDATE devices SET token_hash=? WHERE serial=?",(digest(TOKEN),SERIAL))
         for serial,name,team in SIMS:
             c.execute("INSERT OR IGNORE INTO devices(serial,label,worker,team,transport,battery,privacy,firmware,storage,queue_count,recording,applied_version) VALUES(?,?,?,?,?,95,0,'simulator','simulated',0,0,1)",(serial,"Virtual device",name,team,"simulator"))
+        c.execute("INSERT OR IGNORE INTO prototype_controls(serial) VALUES(?)",(SERIAL,))
         c.commit()
 class ApiError(Exception):
     def __init__(self,status,message):self.status=status;self.message=message
@@ -283,7 +348,12 @@ def heartbeat(c,d,p):
         val=p[key]; require(val is None or (type(val) in (int,float) and lo<=val<=hi),key)
     require(isinstance(p["firmware"],str) and len(p["firmware"])<=40 and p["storage"] in ("ready","fault","unknown"))
     require(uint(p["queue_count"]) and p["queue_count"]<=24 and uint(p["applied_version"]))
-    if p["privacy"]:clear_locations(d["serial"],"visit")
+    if p["privacy"]:
+        clear_locations(d["serial"],"visit")
+        q=controls(c)
+        if q["request_status"] in ("queued","offered"):update_controls(c,request_status="cancelled",interval_seconds=0,session_until=0)
+        elif q["interval_seconds"]:update_controls(c,interval_seconds=0,session_until=0)
+        if q["record_until"]:update_controls(c,record_until=0)
     c.execute("UPDATE devices SET last_seen=?,battery=?,volts=?,privacy=?,firmware=?,storage=?,queue_count=?,recording=?,applied_version=?,transport=? WHERE serial=?",
         (time.time(),p["battery"],p["volts"],int(p["privacy"]),p["firmware"],p["storage"],p["queue_count"],int(p["recording"]),p["applied_version"] or None,transport,d["serial"]))
     return {"test":True,"config_version":d["config_version"],"server_time":int(time.time())}
@@ -389,12 +459,12 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 with db() as c:self.device(c)
                 payload=self.body()
-            with db(post) as c:
+            with db(post or path=="/api/v1/device/config") as c:
                 d=self.device(c)
-                if path=="/api/v1/device/location-tests" and post:return self.committed(c,200,store_location_test(d,payload))
+                if path=="/api/v1/device/location-tests" and post:return self.committed(c,200,store_location_test(c,d,payload))
                 if path=="/api/v1/device/events" and post:return self.committed(c,202,add_event(c,d,payload))
                 if path=="/api/v1/device/heartbeat" and post:return self.committed(c,200,heartbeat(c,d,payload))
-                if path=="/api/v1/device/config" and not post:return self.committed(c,200,config(d))
+                if path=="/api/v1/device/config" and not post:return self.committed(c,200,{**config(d),"prototype":prototype_config(c,d)})
                 if path=="/api/v1/device/config-ack" and post:
                     p=payload;require(set(p)=={"test","version"} and p["test"] is True and p["version"]==d["config_version"])
                     c.execute("UPDATE devices SET applied_version=? WHERE serial=?",(p["version"],d["serial"]));return self.committed(c,200,{"test":True,"applied":True})
@@ -425,11 +495,12 @@ class Handler(BaseHTTPRequestHandler):
             payload=self.body()
         with db(post) as c:
             s=self.session(c,post)
-            if path=="/portal/location-tests" and not post:return self.committed(c,200,test_snapshot())
-            if path=="/portal/location-tests/reference" and post:return self.committed(c,200,test_reference(payload))
+            if path=="/portal/location-tests" and not post:return self.committed(c,200,test_snapshot(c))
+            if path=="/portal/location-tests/reference" and post:return self.committed(c,200,test_reference(c,payload))
+            if path=="/portal/prototype" and post:return self.committed(c,200,prototype_action(c,payload))
             if path=="/portal/location-tests/clear" and post:
                 require(payload=={},"Invalid request")
-                with TEST_LOCK:LOCATION_TESTS.clear()
+                c.execute("DELETE FROM location_test_results")
                 return self.committed(c,200,{"ok":True})
             if path=="/portal/evidence" and not post:return self.committed(c,200,{"test":True,"packets":evidence_packets(c)})
             m=re.fullmatch(r"/portal/evidence/packet/(\d+)\.zip",path)

@@ -82,6 +82,32 @@ with tempfile.TemporaryDirectory() as tmp:
         rows,_=call("/portal/location-tests",**session);assert rows["runs"][0]["reference"]["source"]=="manual" and "accuracy_m" not in rows["runs"][0]["reference"]
         call("/portal/location-tests/clear",{},**session)
         rows,_=call("/portal/location-tests",**session);assert not rows["runs"]
+        call("/portal/prototype",{"action":"once"},expected=401,Origin="https://"+host)
+        call("/portal/prototype",{"action":"once"},expected=403,**{**session,"X-CSRF-Token":"wrong"})
+        call("/portal/prototype",{"action":"once"},**session)
+        cfg,_=call("/api/v1/device/config",**a);job=cfg["prototype"]["location_id"];assert job
+        call("/portal/prototype",{"action":"once"},expected=409,**session)
+        remote={**sample,"run_id":job,"remote":True}
+        call("/api/v1/device/location-tests",remote,**a)
+        call("/api/v1/device/location-tests",remote,**a)
+        rows,_=call("/portal/location-tests",**session);assert len(rows["runs"])==1 and rows["controls"]["request_status"]=="completed"
+        # Restart with the same SQLite volume; session and results survive.
+        proc.terminate();proc.communicate(timeout=5)
+        proc=subprocess.Popen([sys.executable,str(root/"app/server.py")],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+        for _ in range(60):
+            try:call("/health",Host="127.0.0.1:8080");break
+            except OSError:time.sleep(.1)
+        rows,_=call("/portal/location-tests",**session);assert rows["runs"][0]["run_id"]==job
+        call("/portal/prototype",{"action":"start","interval":60},**session)
+        cfg,_=call("/api/v1/device/config",**a);job=cfg["prototype"]["location_id"];assert job
+        call("/portal/prototype",{"action":"stop"},**session)
+        cfg,_=call("/api/v1/device/config",**a);assert cfg["prototype"]["location_id"]==0
+        call("/api/v1/device/location-tests",{**sample,"run_id":job,"remote":True},expected=409,**a)
+        call("/portal/prototype",{"action":"arm","duration":60,"upload":True},expected=403,**session)
+        call("/portal/prototype",{"action":"arm","duration":60,"upload":False},**session)
+        cfg,_=call("/api/v1/device/config",**a);assert cfg["prototype"]["record_id"] and cfg["prototype"]["record_duration"]==60 and not cfg["prototype"]["upload"]
+        call("/portal/prototype",{"action":"disarm"},**session)
+        cfg,_=call("/api/v1/device/config",**a);assert not cfg["prototype"]["record_id"]
         # Reporting transport is backward compatible and does not hide evidence.
         hb=dict(test=True,battery=80,volts=3.9,privacy=True,firmware="test",storage="ready",queue_count=0,recording=False,applied_version=1,transport="cellular")
         call("/api/v1/device/heartbeat",hb,**a)
@@ -89,6 +115,7 @@ with tempfile.TemporaryDirectory() as tmp:
         packets,_=call("/portal/evidence",**session);assert len(packets["packets"])==1
         call("/portal/logout",{},**session)
         call("/portal/snapshot",expected=401,**session)
+        call("/portal/login",login,Origin="https://"+host)
         for _ in range(9):call("/portal/login",{"username":"owner","password":"wrong"},expected=401,Origin="https://"+host)
         call("/portal/login",login,expected=429,Origin="https://"+host)
         print("PASS: hosted proxy checks, host/origin, secure cookies, CSRF, bearer auth, evidence isolation, idempotency, audio disabled, login limit")

@@ -10,7 +10,7 @@ struct TestFix {
   int32_t accuracy=-1, satellites=-1;
   float hdop=-1;
 };
-struct LocationReport { uint32_t id=0; TestFix gnss{},lbs{}; };
+struct LocationReport { uint32_t id=0; TestFix gnss{},lbs{}; bool remote=false; };
 // Explicit, idle-only comparison: LBS then GNSS. Never creates visit/alert evidence.
 class LocationTest {
   enum Stage { Idle, Lbs, Power, Wait, Query, Stop };
@@ -61,9 +61,9 @@ public:
   LocationReport data()const{return report;}
   void sent(){ready=false;report=LocationReport{};}
   void discard(){if(ready){sent();Serial.println("LOC unsent sample discarded");}}
-  void begin(uint32_t now){
+  void begin(uint32_t now,uint32_t id=0){
     if(active()||ready)return;
-    report=LocationReport{};report.id=esp_random();if(!report.id)report.id=1;
+    report=LocationReport{};report.remote=id!=0;report.id=id?id:esp_random();if(!report.id)report.id=1;
     start=now;cancel=false;clean=true;lbsOK=lbsResult=false;
     Serial.println("LOC TEST: one vendor cellular lookup, then up to 90s GNSS; test location uploaded on Wi-Fi, no visits or incidents");
     issue(Lbs,"AT+CLBS=1",now,65000);
