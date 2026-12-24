@@ -22,7 +22,7 @@ Gnss gnss;
 DeviceTransport network;
 bool networkReady=false,networkBusy=false,configAck=false;
 uint32_t appliedVersion=0,visitDuration=board::VISIT_MS,currentVisitDuration=board::VISIT_MS;
-uint32_t nextRequest=0,lastHeartbeat=0,lastConfig=0,lastStatus=0;
+uint32_t nextRequest=0,nextLocAttempt=0,lastHeartbeat=0,lastConfig=0,lastStatus=0;
 uint8_t audioStorage=0;
 uint32_t failures=0;
 
@@ -79,7 +79,7 @@ void trigger(Kind k,uint32_t now) {
 }
 void help(){
   Serial.println("Commands: S status | B battery + LED preview | R ARM TEST recording + local dashboard copies | X stop/disarm recording | U retry last audio upload");
-  Serial.println("M modem diagnostics (idle only) | NET cellular HTTP probe | GPS 5-minute GNSS test | Q exit | AT... modem command");
+  Serial.println("M modem diagnostics (idle only) | NET cellular HTTP probe | TLS / TLSBAD modem HTTPS diagnostics | GPS 5-minute GNSS test | LOC location comparison upload | DROPLOC discard pending sample | Q exit | AT... modem command");
   Serial.println("Delivery, acknowledgement and resolution are controlled by the local API and dashboard.");
 }
 bool parseId(const char* s,uint32_t& id){
@@ -97,6 +97,15 @@ void handleCommand(const char* c){
     if(state.visit||state.incident||audioActive||!storageOK)Serial.println("GPS diagnostics require idle device");
     else if(privacy)Serial.println("GPS diagnostics unavailable while privacy mode is enabled");
     else gnss.gpsDiagnostics(millis());
+  }
+  else if(!strcmp(c,"LOC")){
+    if(state.visit||state.incident||audioActive||!storageOK||privacy)Serial.println("LOC requires idle device and privacy OFF");
+    else gnss.locationDiagnostics(millis());
+  }
+  else if(!strcmp(c,"DROPLOC"))gnss.discardLocation();
+  else if(!strcmp(c,"TLS")||!strcmp(c,"TLSBAD")){
+    if(state.visit||state.incident||audioActive||!storageOK)Serial.println("TLS requires idle device");
+    else gnss.tlsDiagnostics(millis(),!strcmp(c,"TLSBAD"));
   }
   else if(!strcmp(c,"NET")){
     if(state.visit||state.incident||audioActive||!storageOK)Serial.println("CELL probe requires idle device");
@@ -119,7 +128,11 @@ void networkTick(uint32_t now){
   NetworkResult result;
   if(network.poll(result)){
     networkBusy=false;
-    if(result.op==NetworkOp::Location){
+    if(result.op==NetworkOp::LocationTest){
+      if(result.ok){gnss.locationSent(result.id);Serial.println("LOC comparison uploaded");}
+      else Serial.printf("LOC upload unconfirmed HTTP=%d; sample retained in RAM\n",result.code);
+      nextLocAttempt=now+(result.ok?250:10000);nextRequest=now+250;
+    }else if(result.op==NetworkOp::Location){
       if(result.ok||result.code==404||result.code==409||result.code==422){gnss.done(result.id);Serial.printf("TEST GNSS update id=%lu HTTP=%d\n",(unsigned long)result.id,result.code);}
       nextRequest=now+(result.ok?250:2000);
     }else if(!result.ok){
@@ -182,6 +195,9 @@ void networkTick(uint32_t now){
     }
     if(!found){gpsparse::Fix fix;uint32_t delay;
       if(gnss.pending(state,j.id,fix,delay)){j.op=NetworkOp::Location;j.lat=fix.lat;j.lon=fix.lon;j.fixUtc=fix.utc;j.fixDelay=delay;found=true;}
+    }
+    if(!found&&!privacy&&gnss.locationPending()&&int32_t(now-nextLocAttempt)>=0){
+      j.op=NetworkOp::LocationTest;j.testLocation=gnss.locationData();j.id=j.testLocation.id;found=true;
     }
     if(!found)return;
   }

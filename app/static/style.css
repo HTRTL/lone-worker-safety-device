@@ -6,3 +6,10 @@
 .evidence-audio{border:1px solid #dce3e0;border-radius:8px;padding:12px;margin:12px 0}
 .evidence-audio audio{width:100%;margin:8px 0}
 .audio-hash{overflow-wrap:anywhere}
+
+.loc-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.loc-fix{border:1px solid #dce1dc;border-radius:9px;padding:12px}
+.loc-plot{width:100%;max-width:340px;display:block;margin:14px auto}
+.location-reference{display:grid;gap:8px;margin-top:14px}
+.location-reference button{justify-self:start}
+@media(max-width:600px){.loc-grid{grid-template-columns:1fr}}

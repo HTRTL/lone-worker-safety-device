@@ -47,6 +47,26 @@ with tempfile.TemporaryDirectory() as tmp:
         call("/api/v1/device/events/1/location",{"test":True,"lat":1.0,"lon":2.0,"fix_utc":int(time.time()),"delay_seconds":1},**a)
         packets,_=call("/portal/evidence",**session);assert packets["packets"][0]["location"]["lat"]==1.0
         call("/api/v1/device/test-audio",{},expected=403,**a)
+        # Opt-in diagnostics remain separate from event evidence.
+        def fix(status="fix",lat=1.0,lon=2.0,accuracy=None):
+            return dict(status=status,elapsed_ms=1200,lat=lat,lon=lon,accuracy_m=accuracy,satellites=None,hdop=None)
+        sample={"test":True,"run_id":9,"gnss":fix(),"lbs":fix(lat=1.001,accuracy=550)}
+        call("/api/v1/device/location-tests",sample,expected=401)
+        call("/portal/location-tests",expected=401)
+        call("/api/v1/device/location-tests",sample,**a)
+        call("/api/v1/device/location-tests",sample,**a)
+        call("/api/v1/device/location-tests",{**sample,"lbs":fix(lat=1.1,accuracy=550)},expected=409,**a)
+        call("/api/v1/device/location-tests",{**sample,"run_id":10,"gnss":fix(lat=91)},expected=422,**a)
+        rows,_=call("/portal/location-tests",**session);assert len(rows["runs"])==1 and rows["runs"][0]["reference"] is None
+        call("/portal/location-tests/reference",{"run_id":9,"lat":1.0,"lon":2.0,"label":"Office bench"},**session)
+        rows,_=call("/portal/location-tests",**session);assert rows["runs"][0]["reference"]["lat"]==1.0
+        call("/portal/location-tests/clear",{},**session)
+        rows,_=call("/portal/location-tests",**session);assert not rows["runs"]
+        # Reporting transport is backward compatible and does not hide evidence.
+        hb=dict(test=True,battery=80,volts=3.9,privacy=True,firmware="test",storage="ready",queue_count=0,recording=False,applied_version=1,transport="cellular")
+        call("/api/v1/device/heartbeat",hb,**a)
+        call("/api/v1/device/location-tests",sample,expected=409,**a)
+        packets,_=call("/portal/evidence",**session);assert len(packets["packets"])==1
         call("/portal/logout",{},**session)
         call("/portal/snapshot",expected=401,**session)
         for _ in range(9):call("/portal/login",{"username":"owner","password":"wrong"},expected=401,Origin="https://"+host)

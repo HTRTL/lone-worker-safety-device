@@ -34,6 +34,51 @@ SERIAL="LW-001"
 LOCATIONS={}
 LOCATION_LOCK=threading.Lock()
 LOCATION_TTL=600
+# Opt-in field tests only: separate from operational visits and evidence.
+# Volatile by design, limited to 100 samples / 24 hours.
+LOCATION_TESTS={}
+TEST_LOCK=threading.Lock()
+TEST_TTL=86400
+def purge_tests():
+    now=time.time()
+    for key,row in list(LOCATION_TESTS.items()):
+        if now-row["received"]>=TEST_TTL:LOCATION_TESTS.pop(key,None)
+def validate_test_fix(f,source):
+    require(isinstance(f,dict) and set(f)=={"status","elapsed_ms","lat","lon","accuracy_m","satellites","hdop"})
+    require(f["status"] in ("fix","timeout","error","unavailable") and uint(f["elapsed_ms"]) and f["elapsed_ms"]<=360000)
+    for field,limit in (("lat",90),("lon",180)):
+        v=f[field]
+        require((type(v) in (float,int) and -limit<=v<=limit) if f["status"]=="fix" else v is None)
+    for field,limit in (("accuracy_m",1000000),("satellites",300),("hdop",100)):
+        v=f[field];require(v is None or (type(v) in (int,float) and 0<=v<=limit))
+    require(f["accuracy_m"] is None if source=="gnss" else f["satellites"] is None and f["hdop"] is None)
+def store_location_test(d,p):
+    require(set(p)=={"test","run_id","gnss","lbs"} and p["test"] is True and uint(p["run_id"],False))
+    require(not d["privacy"],"Privacy mode enabled",409)
+    for source in ("gnss","lbs"):validate_test_fix(p[source],source)
+    key=(d["serial"],p["run_id"])
+    with TEST_LOCK:
+        purge_tests()
+        old=LOCATION_TESTS.get(key)
+        if old:
+            require(old["gnss"]==p["gnss"] and old["lbs"]==p["lbs"],"Conflicting test ID",409)
+        else:
+            if len(LOCATION_TESTS)>=100:LOCATION_TESTS.pop(min(LOCATION_TESTS,key=lambda k:LOCATION_TESTS[k]["received"]))
+            LOCATION_TESTS[key]={"serial":d["serial"],"run_id":p["run_id"],"received":time.time(),"gnss":p["gnss"],"lbs":p["lbs"],"reference":None,"label":""}
+    return {"test":True,"stored":True,"run_id":p["run_id"]}
+def test_snapshot():
+    with TEST_LOCK:
+        purge_tests()
+        return {"test":True,"runs":sorted((dict(row) for row in LOCATION_TESTS.values()),key=lambda x:x["received"],reverse=True)}
+def test_reference(p):
+    require(set(p)=={"run_id","lat","lon","label"} and uint(p["run_id"],False))
+    require(type(p["lat"]) in (float,int) and -90<=p["lat"]<=90 and type(p["lon"]) in (float,int) and -180<=p["lon"]<=180)
+    require(isinstance(p["label"],str) and len(p["label"])<=100)
+    with TEST_LOCK:
+        purge_tests();row=LOCATION_TESTS.get((SERIAL,p["run_id"]))
+        require(row is not None,"Unknown or expired test",404)
+        row["reference"]={"lat":p["lat"],"lon":p["lon"]};row["label"]=p["label"]
+    return {"ok":True}
 def purge_locations():
     now=time.time()
     with LOCATION_LOCK:
@@ -210,7 +255,7 @@ def evidence_packets(c,event_id=None):
     rows=c.execute("""SELECT e.serial,e.id,e.kind,e.visit,e.incident,e.received,e.uptime,e.ack_at,
         d.worker,i.resolved FROM events e JOIN devices d USING(serial)
         LEFT JOIN incidents i ON i.serial=e.serial AND i.id=e.incident
-        WHERE d.transport='wifi' AND e.kind IN ('alert.concern','alert.sos_test') AND (? IS NULL OR (e.serial=? AND e.id=?)) ORDER BY e.received DESC LIMIT 100""",(event_id,SERIAL,event_id)).fetchall()
+        WHERE d.serial='LW-001' AND e.kind IN ('alert.concern','alert.sos_test') AND (? IS NULL OR (e.serial=? AND e.id=?)) ORDER BY e.received DESC LIMIT 100""",(event_id,SERIAL,event_id)).fetchall()
     result=[]
     for row in rows:
         p=dict(row);serial,i=p["serial"],p["id"]
@@ -222,15 +267,18 @@ def evidence_packets(c,event_id=None):
 def config(d):
     return {"test":True,"version":d["config_version"],"visit_seconds":d["visit_seconds"],"record_seconds":30,"heartbeat_seconds":15,"location_mode":"event_gnss","privacy_switch":True}
 def heartbeat(c,d,p):
-    require(set(p)=={"test","battery","volts","privacy","firmware","storage","queue_count","recording","applied_version"})
+    keys={"test","battery","volts","privacy","firmware","storage","queue_count","recording","applied_version"}
+    require(set(p)==keys or set(p)==keys|{"transport"})
+    transport=p.get("transport","wifi")
+    require(transport in ("wifi","cellular"))
     require(p["test"] is True and type(p["privacy"]) is bool and type(p["recording"]) is bool)
     for key,lo,hi in (("battery",0,100),("volts",2,5)):
         val=p[key]; require(val is None or (type(val) in (int,float) and lo<=val<=hi),key)
     require(isinstance(p["firmware"],str) and len(p["firmware"])<=40 and p["storage"] in ("ready","fault","unknown"))
     require(uint(p["queue_count"]) and p["queue_count"]<=24 and uint(p["applied_version"]))
     if p["privacy"]:clear_locations(d["serial"],"visit")
-    c.execute("UPDATE devices SET last_seen=?,battery=?,volts=?,privacy=?,firmware=?,storage=?,queue_count=?,recording=?,applied_version=? WHERE serial=?",
-        (time.time(),p["battery"],p["volts"],int(p["privacy"]),p["firmware"],p["storage"],p["queue_count"],int(p["recording"]),p["applied_version"] or None,d["serial"]))
+    c.execute("UPDATE devices SET last_seen=?,battery=?,volts=?,privacy=?,firmware=?,storage=?,queue_count=?,recording=?,applied_version=?,transport=? WHERE serial=?",
+        (time.time(),p["battery"],p["volts"],int(p["privacy"]),p["firmware"],p["storage"],p["queue_count"],int(p["recording"]),p["applied_version"] or None,transport,d["serial"]))
     return {"test":True,"config_version":d["config_version"],"server_time":int(time.time())}
 def snapshot(c):
     now=time.time()
@@ -334,6 +382,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload=self.body()
             with db(post) as c:
                 d=self.device(c)
+                if path=="/api/v1/device/location-tests" and post:return self.committed(c,200,store_location_test(d,payload))
                 if path=="/api/v1/device/events" and post:return self.committed(c,202,add_event(c,d,payload))
                 if path=="/api/v1/device/heartbeat" and post:return self.committed(c,200,heartbeat(c,d,payload))
                 if path=="/api/v1/device/config" and not post:return self.committed(c,200,config(d))
@@ -367,6 +416,12 @@ class Handler(BaseHTTPRequestHandler):
             payload=self.body()
         with db(post) as c:
             s=self.session(c,post)
+            if path=="/portal/location-tests" and not post:return self.committed(c,200,test_snapshot())
+            if path=="/portal/location-tests/reference" and post:return self.committed(c,200,test_reference(payload))
+            if path=="/portal/location-tests/clear" and post:
+                require(payload=={},"Invalid request")
+                with TEST_LOCK:LOCATION_TESTS.clear()
+                return self.committed(c,200,{"ok":True})
             if path=="/portal/evidence" and not post:return self.committed(c,200,{"test":True,"packets":evidence_packets(c)})
             m=re.fullmatch(r"/portal/evidence/packet/(\d+)\.zip",path)
             if m and not post:

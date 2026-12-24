@@ -5,6 +5,8 @@
 #include "Domain.h"
 #include "GnssParse.h"
 #include "GpsBench.h"
+#include "LocationTest.h"
+#include "TlsBench.h"
 // All modem reads are bounded and non-blocking. No position is written to NVS/SD.
 class Gnss {
   enum Mode { Off, Starting, Searching, Stopping };
@@ -13,6 +15,9 @@ class Gnss {
   char line[256]{};size_t len=0;bool overflow=false;
   // Diagnostic session shares the GNSS UART; only one command may be outstanding.
   GpsBench gpsBench;
+  LocationTest locationTest;
+  TlsBench tlsBench;
+  bool modemQuarantined=false;
   bool diag=false, diagBusy=false, diagExit=false;
   bool lbsPending=false,lbsAck=false,lbsResult=false;
   uint32_t diagDeadline=0, diagTouched=0, diagLastRx=0;
@@ -30,6 +35,7 @@ class Gnss {
     const char* commands[]={"AT","ATI","AT+CGMR","AT+CPIN?","AT+CSQ",
       "AT+COPS?","AT+CEREG?","AT+CGREG?","AT+CREG?","AT+CGATT?",
       "AT+CGDCONT?","AT+CGACT?","AT+CGPADDR","AT+CGPADDR=1",
+      "AT+CSSLCFG=?","AT+CSSLCFG?","AT+CCERTLIST","AT+HTTPPARA=?","AT+CCLK?",
       "AT+CLBS=?","AT+CLBS=1","AT+CLBS=1,1","AT+CPSI?",
       "AT+CGDCONT=1,\"IP\",\"mob.asm.net\"","AT+CGACT=1,1"};
     for(const char* c:commands)if(!strcmp(s,c))return true;
@@ -122,7 +128,26 @@ class Gnss {
   }
 public:
   bool diagnosticSession()const{return diag;}
+  void tlsDiagnostics(uint32_t now,bool invalid){
+    if(!diag||diagExit||diagBusy||modemQuarantined||now-diagLastRx<300){
+      Serial.println("TLS requires idle M diagnostic session");return;
+    }
+    tlsBench.begin(now,invalid);
+    if(tlsBench.active()){diagBusy=true;diagTouched=now;}
+  }
+  void locationDiagnostics(uint32_t now){
+    if(!diag||diagExit||diagBusy||modemQuarantined||now-diagLastRx<300||locationTest.pending()){
+      Serial.println("LOC requires idle M session and no pending sample; wait for upload or discard with DROPLOC");return;
+    }
+    diagBusy=true;diagTouched=now;locationTest.begin(now);
+  }
+  bool locationPending()const{return locationTest.pending();}
+  LocationReport locationData()const{return locationTest.data();}
+  void locationSent(uint32_t id){if(locationTest.pending()&&locationTest.data().id==id)locationTest.sent();}
+  void discardLocation(){locationTest.discard();}
+
   void startDiagnostics(uint32_t now){
+    if(modemQuarantined){Serial.println("MODEM unavailable; power cycle");return;}
     if(diag){Serial.println(diagExit?"MODEM waiting to close":"MODEM diagnostics already active");return;}
     if(mode!=Off||active()||Serial1.available()||len){
       Serial.println("MODEM GNSS busy or not confirmed off; retry M when idle");return;
@@ -180,15 +205,22 @@ public:
         Serial.printf("TEST GNSS %s id=%lu\n",relevant?"expired/no fix":"cancelled",(unsigned long)t.e.id);t=Target{};
       }
     }
+    if(privacy)locationTest.discard();
+    if(modemQuarantined)return;
     if(diag){
       if((state.visit||state.incident)&&!diagExit)endDiagnostics();
-      bool gpsWasActive=gpsBench.active();
+      bool gpsWasActive=gpsBench.active(),locWasActive=locationTest.active(),tlsWasActive=tlsBench.active();
       for(int i=0;i<256&&Serial1.available();i++){
         char c=Serial1.read();diagLastRx=now;
+        if(tlsWasActive&&tlsBench.waitingPrompt()&&c=='>'){
+          len=0;overflow=false;tlsBench.prompt(now);continue;
+        }
         if(c=='\r'||c=='\n'){
           if(len&&!overflow){
             line[len]=0;
-            if(gpsBench.active())gpsBench.line(line,now);
+            if(tlsWasActive){if(tlsBench.active())tlsBench.line(line,now);}
+            else if(locWasActive){if(locationTest.active())locationTest.line(line,now);}
+            else if(gpsBench.active())gpsBench.line(line,now);
             else if(line[0]!='$'){ // Never echo unsolicited raw NMEA with coordinates.
               Serial.print("MODEM < ");Serial.println(line);
               if(probe!=ProbeIdle)probeLine(line,now);
@@ -206,6 +238,22 @@ public:
           }else if(overflow)Serial.println("MODEM response line too long (discarded)");
           len=0;overflow=false;
         }else if(len<sizeof(line)-1&&!overflow)line[len++]=c;else overflow=true;
+      }
+      if(tlsWasActive){
+        tlsBench.tick(now,diagExit||state.visit||state.incident);
+        if(!tlsBench.active()){
+          diagBusy=false;diagTouched=now;diagLastRx=now;
+          if(!tlsBench.cleanupOK()){finishDiag();modemQuarantined=true;}
+        }
+        return;
+      }
+      if(locWasActive){
+        locationTest.tick(now,diagExit||privacy||state.visit||state.incident);
+        if(!locationTest.active()){
+          diagBusy=false;diagTouched=now;diagLastRx=now;
+          if(!locationTest.cleanupOK()){finishDiag();modemQuarantined=true;}
+        }
+        return;
       }
       if(gpsWasActive){
         gpsBench.tick(now,diagExit||privacy);

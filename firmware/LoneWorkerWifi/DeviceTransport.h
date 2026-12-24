@@ -11,11 +11,13 @@
 #include "DeviceSecrets.h"
 #include "Domain.h"
 #include "Board.h"
-enum class NetworkOp : uint8_t { Event, Status, Heartbeat, Config, ConfigAck, Location };
+#include "LocationTest.h"
+enum class NetworkOp : uint8_t { Event, Status, Heartbeat, Config, ConfigAck, Location, LocationTest };
 struct NetworkJob {
   NetworkOp op;domain::Event event{};uint32_t id=0,version=0,count=0;
   bool valid=false,privacy=false,recording=false;uint8_t storage=0;
   float battery=0,volts=0;
+  LocationReport testLocation{};
   double lat=0,lon=0;uint32_t fixUtc=0,fixDelay=0;
 };
 struct NetworkResult {
@@ -53,10 +55,23 @@ class DeviceTransport {
         path+="heartbeat";
         if(j.valid){payload["battery"]=j.battery;payload["volts"]=j.volts;}
         else{payload["battery"]=nullptr;payload["volts"]=nullptr;}
-        payload["privacy"]=j.privacy;payload["firmware"]=board::VERSION;
+        payload["privacy"]=j.privacy;payload["firmware"]=board::VERSION;payload["transport"]="wifi";
         payload["storage"]=j.storage==2?"fault":j.storage==1?"ready":"unknown";
         payload["queue_count"]=j.count;payload["recording"]=j.recording;payload["applied_version"]=j.version;break;
       case NetworkOp::Location:path+="events/"+String(j.id)+"/location";payload["lat"]=j.lat;payload["lon"]=j.lon;payload["fix_utc"]=j.fixUtc;payload["delay_seconds"]=j.fixDelay;break;
+      case NetworkOp::LocationTest:{
+        path+="location-tests";payload["run_id"]=j.testLocation.id;
+        auto addFix=[&](const char* key,const TestFix& f){
+          JsonObject x=payload[key].to<JsonObject>();
+          x["status"]=f.status==1?"fix":f.status==2?"timeout":f.status==3?"error":"unavailable";
+          x["elapsed_ms"]=f.elapsed;
+          if(f.status==1){x["lat"]=f.lat;x["lon"]=f.lon;}else{x["lat"]=nullptr;x["lon"]=nullptr;}
+          if(f.accuracy>=0)x["accuracy_m"]=f.accuracy;else x["accuracy_m"]=nullptr;
+          if(f.satellites>=0)x["satellites"]=f.satellites;else x["satellites"]=nullptr;
+          if(f.hdop>=0)x["hdop"]=f.hdop;else x["hdop"]=nullptr;
+        };
+        addFix("gnss",j.testLocation.gnss);addFix("lbs",j.testLocation.lbs);break;
+      }
       case NetworkOp::Config:path+="config";post=false;break;
       case NetworkOp::ConfigAck:path+="config-ack";payload["version"]=j.version;break;
     }
@@ -75,6 +90,7 @@ class DeviceTransport {
             r.ok=response["id"].is<uint32_t>()&&response["id"].as<uint32_t>()==r.id&&response["state"].as<String>()=="accepted"&&response["acknowledged"].is<bool>()&&response["incident_resolved"].is<bool>();
             r.ack=response["acknowledged"].as<bool>();r.resolved=response["incident_resolved"].as<bool>();
           }else if(j.op==NetworkOp::Location){r.ok=response["stored"].is<bool>()&&response["stored"].as<bool>()&&response["id"].as<uint32_t>()==r.id;
+          }else if(j.op==NetworkOp::LocationTest){r.ok=response["stored"].as<bool>()&&response["run_id"].as<uint32_t>()==r.id;
           }else if(j.op==NetworkOp::Config){
             r.version=response["version"].as<uint32_t>();r.visitSeconds=response["visit_seconds"].as<uint32_t>();
             r.ok=r.version>0&&r.visitSeconds>=60&&r.visitSeconds<=10800&&response["record_seconds"].as<int>()==30&&(response["location_mode"].as<String>()=="event_gnss"||response["location_mode"].as<String>()=="disabled_bench")&&response["privacy_switch"].as<bool>();
